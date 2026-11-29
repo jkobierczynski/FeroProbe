@@ -39,6 +39,9 @@ pub fn payload_for(port: u16) -> &'static [u8] {
         // probe (transaction ID "FP", IDS rule 9100030); a responder
         // ignores the root query below.
         5353 => &MDNS_SERVICES_QUERY,
+        // SIP: an OPTIONS request (RFC 3261 11), FeroProbe's User-Agent
+        // (IDS rule 9100044), answered by SIP servers and phones.
+        5060 => SIP_OPTIONS_REQUEST,
         // DNS: standard query for the root NS records.
         53 => &[
             0x13, 0x37, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -63,6 +66,18 @@ pub fn payload_for(port: u16) -> &'static [u8] {
         _ => crate::packet::UDP_MARKER,
     }
 }
+
+/// SIP OPTIONS request from FeroProbe (`rport` so the reply comes back to
+/// the probe's own port).
+const SIP_OPTIONS_REQUEST: &[u8] = b"OPTIONS sip:feroprobe.invalid SIP/2.0\r\n\
+Via: SIP/2.0/UDP feroprobe.invalid;rport;branch=z9hG4bKferoprobe\r\n\
+Max-Forwards: 70\r\n\
+From: <sip:feroprobe@feroprobe.invalid>;tag=feroprobe\r\n\
+To: <sip:feroprobe.invalid>\r\n\
+Call-ID: feroprobe@feroprobe.invalid\r\n\
+CSeq: 1 OPTIONS\r\n\
+User-Agent: FeroProbe\r\n\
+Content-Length: 0\r\n\r\n";
 
 /// DNS-SD query: ID "FP", one question, PTR
 /// _services._dns-sd._udp.local, class IN.

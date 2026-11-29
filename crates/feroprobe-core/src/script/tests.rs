@@ -8884,3 +8884,122 @@ end
         ]
     );
 }
+
+/// A SIP server's answer to a request: a 100 Trying first, then 200 OK
+/// with an Allow header in two lines and a short body.
+fn sip_reply(request: &str) -> Vec<String> {
+    let via = request
+        .lines()
+        .find(|l| l.starts_with("Via:"))
+        .unwrap_or("Via: x")
+        .to_string();
+    vec![
+        format!("SIP/2.0 100 Trying\r\n{via}\r\nContent-Length: 0\r\n\r\n"),
+        format!(
+            "SIP/2.0 200 OK\r\n{via}\r\nallow: OPTIONS, INVITE\r\nAllow: BYE\r\n\
+             Server: Lab\r\nContent-Length: 4\r\n\r\nv=0\n"
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn nse_sip_options_over_udp_and_tcp_and_refused_logins() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let seen: Seen = Default::default();
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let uport = udp.local_addr().unwrap().port();
+    let keep = seen.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = udp.recv_from(&mut buf).await {
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            keep.lock()
+                .unwrap()
+                .push(format!("udp {}", req.lines().next().unwrap_or("")));
+            assert!(req.contains("\r\nUser-Agent: FeroProbe NSE\r\n"), "{req}");
+            assert!(req.contains("Via: SIP/2.0/UDP 127.0.0.1:"), "{req}");
+            for r in sip_reply(&req) {
+                let _ = udp.send_to(r.as_bytes(), peer).await;
+            }
+        }
+    });
+    let keep = seen.clone();
+    let tport = tcp_server(move |mut s| {
+        let keep = keep.clone();
+        async move {
+            let mut buf = vec![0u8; 4096];
+            let mut got = Vec::new();
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let req = String::from_utf8_lossy(&got).into_owned();
+            keep.lock()
+                .unwrap()
+                .push(format!("tcp {}", req.lines().next().unwrap_or("")));
+            // The final reply split in two writes.
+            let all = sip_reply(&req).concat();
+            let (a, b) = all.split_at(all.len() - 10);
+            let _ = s.write_all(a.as_bytes()).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = s.write_all(b.as_bytes()).await;
+        }
+    })
+    .await;
+    let src = r#"
+local sip = require "sip"
+description = "test"
+categories = { "safe" }
+portrule = function() return true end
+action = function(host, port)
+  local s = sip.Session:new(host, port)
+  assert(s:connect())
+  local ok, r = s:options()
+  local o = { port.protocol, tostring(ok), tostring(r:getErrorCode()), r:getHeader("ALLOW"),
+    r:getHeader("server"), r:getBody() }
+  local req = sip.Request:new(sip.Method.REGISTER)
+  req:setUri("sip:" .. s.sessdata:getServer())
+  local okr, er = s:exch(req)
+  local oki, ei = s:invite("sip:100@x")
+  s:close()
+  local h = sip.Helper:new(host, port, { expires = 0 })
+  assert(h:connect())
+  h:setCredentials("100", "secret100")
+  local okh, eh = h:register()
+  h:close()
+  o[#o + 1] = tostring(okr) .. " " .. er
+  o[#o + 1] = tostring(oki) .. " " .. tostring(okh) .. " " .. tostring(eh == er and ei == er)
+  return table.concat(o, "|")
+end
+"#;
+    let scan = ScriptScan::new(vec![script("sipt", src)], ArgTable::default(), None).unwrap();
+    let mut hosts = vec![host_with_services(&[(uport, "sip"), (tport, "sip")])];
+    hosts[0].ports[0].protocol = Protocol::Udp;
+    scan.scan_hosts(&mut hosts).await;
+    let out: Vec<&str> = hosts[0]
+        .ports
+        .iter()
+        .map(|p| p.scripts[0].output.as_str())
+        .collect();
+    let refused = "SIP logins and calls are not supported by FeroProbe (OPTIONS only)";
+    assert_eq!(
+        out,
+        [
+            format!("udp|true|200|OPTIONS, INVITE, BYE|Lab|v=0\n|false {refused}|false false true"),
+            format!("tcp|true|200|OPTIONS, INVITE, BYE|Lab|v=0\n|false {refused}|false false true"),
+        ]
+    );
+    // Only the two OPTIONS requests reached the servers.
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "tcp OPTIONS sip:127.0.0.1 SIP/2.0".to_string(),
+            "udp OPTIONS sip:127.0.0.1 SIP/2.0".to_string(),
+        ]
+    );
+}

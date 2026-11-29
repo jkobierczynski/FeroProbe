@@ -122,6 +122,7 @@ const NSE_MODULES: &[(&str, &str)] = &[
     ("rand", include_str!("nse/rand.lua")),
     ("rpc", include_str!("nse/rpc.lua")),
     ("shortport", include_str!("nse/shortport.lua")),
+    ("sip", include_str!("nse/sip.lua")),
     ("slaxml", include_str!("nse/slaxml.lua")),
     ("smb", include_str!("nse/smb.lua")),
     ("smb2", include_str!("nse/smb2.lua")),

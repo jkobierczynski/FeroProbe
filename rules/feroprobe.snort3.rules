@@ -158,3 +158,7 @@ alert tcp any any -> $HOME_NET any (msg:"FeroProbe AFP DSI session from an NSE s
 # DNS-SD (NSE dnssd module, dns-service-discovery): unicast mDNS queries
 # to UDP 5353 with transaction ID 0x4650 ("FP"), one question.
 alert udp any any -> $HOME_NET 5353 (msg:"FeroProbe DNS-SD query from an NSE script (transaction ID FP)"; content:"FP", depth 2; pcre:"/^FP[\x00\x01]\x00\x00\x01\x00\x00\x00\x00\x00\x00/s"; classtype:attempted-recon; sid:9100043; rev:1;)
+# SIP (NSE sip module, sip-methods; -sU payload to 5060): OPTIONS requests
+# with User-Agent "FeroProbe" or "FeroProbe NSE".
+alert udp any any -> $HOME_NET any (msg:"FeroProbe SIP OPTIONS request (sip module or -sU)"; content:"OPTIONS sip:", depth 12; content:"|0D 0A|User-Agent: FeroProbe", distance 0; classtype:attempted-recon; sid:9100044; rev:1;)
+alert tcp any any -> $HOME_NET any (msg:"FeroProbe SIP OPTIONS request over TCP (sip module)"; flow:established,to_server; content:"OPTIONS sip:", depth 12; content:"|0D 0A|User-Agent: FeroProbe", distance 0; classtype:attempted-recon; sid:9100045; rev:1;)

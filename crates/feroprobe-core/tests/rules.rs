@@ -396,3 +396,32 @@ fn nse_dnssd_rule_matches_its_queries() {
     assert!(!content_match(&contents(rule), &other));
     assert!(!pcre.is_match(&q(0x84)));
 }
+
+/// The sip rules match the sip module's OPTIONS requests over UDP and TCP
+/// (and -sU's payload to 5060), not another client's.
+#[test]
+fn nse_sip_rules_match_its_requests() {
+    let suricata = sids(&rules("feroprobe.rules"));
+    let request = |ua: &str| {
+        format!(
+            "OPTIONS sip:192.0.2.1 SIP/2.0\r\nVia: SIP/2.0/UDP 192.0.2.9:5070;rport;branch=z9hG4bKx\r\n\
+             Max-Forwards: 70\r\nCSeq: 1235 OPTIONS\r\nUser-Agent: {ua}\r\nContent-Length: 0\r\n\r\n"
+        )
+        .into_bytes()
+    };
+    for sid in [9100044, 9100045] {
+        let rule = contents(&suricata[&sid].1);
+        assert!(content_match(&rule, &request("FeroProbe NSE")));
+        assert!(content_match(&rule, &request("FeroProbe")));
+        assert!(!content_match(&rule, &request("Nmap NSE")));
+        // A REGISTER from FeroProbe's User-Agent is not an OPTIONS request.
+        let mut register = request("FeroProbe NSE");
+        register.splice(0..7, *b"REGISTER");
+        assert!(!content_match(&rule, &register));
+    }
+    let udp = contents(&suricata[&9100044].1);
+    assert!(content_match(&udp, feroprobe_core::udp::payload_for(5060)));
+    // -sU's DNS-SD payload to 5353 matches the dnssd rule too.
+    let mdns = contents(&suricata[&9100043].1);
+    assert!(content_match(&mdns, feroprobe_core::udp::payload_for(5353)));
+}

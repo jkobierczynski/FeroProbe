@@ -268,6 +268,10 @@ logs in as a guest only, so it never sends a password, and it lists only
 inside a share, never a path with `..`. The `dnssd` module's mDNS queries
 carry transaction ID `FP` (rule 9100043) and go only to the scanned host;
 it sends no multicast query, so the broadcast DNS-SD scripts do nothing.
+The `sip` module sends only OPTIONS requests, with User-Agent
+`FeroProbe NSE` (rules 9100044/9100045); it registers nowhere and calls
+no one, so it never sends a password and never rings a phone. `-sU`'s
+SIP payload to 5060 carries User-Agent `FeroProbe` (rule 9100044).
 
 ### Detection rules for defenders
 
