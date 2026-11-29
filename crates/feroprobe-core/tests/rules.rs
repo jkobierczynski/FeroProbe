@@ -372,3 +372,56 @@ fn nse_afp_rule_matches_its_requests() {
     command[1] = 0x02;
     assert!(!pcre.is_match(&command));
 }
+
+/// The dnssd rule matches FeroProbe's unicast mDNS queries (with or
+/// without RD), and not another ID or a responder's answer.
+#[test]
+fn nse_dnssd_rule_matches_its_queries() {
+    let suricata = sids(&rules("feroprobe.rules"));
+    let rule = &suricata[&9100043].1;
+    let start = rule.find("pcre:\"/").unwrap() + 7;
+    let end = rule[start..].find("/s\"").unwrap() + start;
+    let pcre = regex::bytes::Regex::new(&format!("(?s-u){}", &rule[start..end])).unwrap();
+    let q = |flags: u8| -> Vec<u8> {
+        let mut p = vec![b'F', b'P', flags, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        p.extend_from_slice(b"\x09_services\x07_dns-sd\x04_udp\x05local\x00\x00\x0c\x00\x01");
+        p
+    };
+    for pkt in [q(1), q(0)] {
+        assert!(content_match(&contents(rule), &pkt));
+        assert!(pcre.is_match(&pkt), "{pkt:02x?}");
+    }
+    let mut other = q(1);
+    other[0] = 0;
+    assert!(!content_match(&contents(rule), &other));
+    assert!(!pcre.is_match(&q(0x84)));
+}
+
+/// The sip rules match the sip module's OPTIONS requests over UDP and TCP
+/// (and -sU's payload to 5060), not another client's.
+#[test]
+fn nse_sip_rules_match_its_requests() {
+    let suricata = sids(&rules("feroprobe.rules"));
+    let request = |ua: &str| {
+        format!(
+            "OPTIONS sip:192.0.2.1 SIP/2.0\r\nVia: SIP/2.0/UDP 192.0.2.9:5070;rport;branch=z9hG4bKx\r\n\
+             Max-Forwards: 70\r\nCSeq: 1235 OPTIONS\r\nUser-Agent: {ua}\r\nContent-Length: 0\r\n\r\n"
+        )
+        .into_bytes()
+    };
+    for sid in [9100044, 9100045] {
+        let rule = contents(&suricata[&sid].1);
+        assert!(content_match(&rule, &request("FeroProbe NSE")));
+        assert!(content_match(&rule, &request("FeroProbe")));
+        assert!(!content_match(&rule, &request("Nmap NSE")));
+        // A REGISTER from FeroProbe's User-Agent is not an OPTIONS request.
+        let mut register = request("FeroProbe NSE");
+        register.splice(0..7, *b"REGISTER");
+        assert!(!content_match(&rule, &register));
+    }
+    let udp = contents(&suricata[&9100044].1);
+    assert!(content_match(&udp, feroprobe_core::udp::payload_for(5060)));
+    // -sU's DNS-SD payload to 5353 matches the dnssd rule too.
+    let mdns = contents(&suricata[&9100043].1);
+    assert!(content_match(&mdns, feroprobe_core::udp::payload_for(5353)));
+}

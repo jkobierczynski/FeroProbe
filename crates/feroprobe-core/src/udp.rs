@@ -35,8 +35,15 @@ use crate::timing::pace;
 /// A payload likely to make the service on `port` reply, or empty.
 pub fn payload_for(port: u16) -> &'static [u8] {
     match port {
+        // mDNS: a DNS-SD service type list query (RFC 6763 9), the -sV
+        // probe (transaction ID "FP", IDS rule 9100030); a responder
+        // ignores the root query below.
+        5353 => &MDNS_SERVICES_QUERY,
+        // SIP: an OPTIONS request (RFC 3261 11), FeroProbe's User-Agent
+        // (IDS rule 9100044), answered by SIP servers and phones.
+        5060 => SIP_OPTIONS_REQUEST,
         // DNS: standard query for the root NS records.
-        53 | 5353 => &[
+        53 => &[
             0x13, 0x37, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
             0x02, 0x00, 0x01,
         ],
@@ -59,6 +66,23 @@ pub fn payload_for(port: u16) -> &'static [u8] {
         _ => crate::packet::UDP_MARKER,
     }
 }
+
+/// SIP OPTIONS request from FeroProbe (`rport` so the reply comes back to
+/// the probe's own port).
+const SIP_OPTIONS_REQUEST: &[u8] = b"OPTIONS sip:feroprobe.invalid SIP/2.0\r\n\
+Via: SIP/2.0/UDP feroprobe.invalid;rport;branch=z9hG4bKferoprobe\r\n\
+Max-Forwards: 70\r\n\
+From: <sip:feroprobe@feroprobe.invalid>;tag=feroprobe\r\n\
+To: <sip:feroprobe.invalid>\r\n\
+Call-ID: feroprobe@feroprobe.invalid\r\n\
+CSeq: 1 OPTIONS\r\n\
+User-Agent: FeroProbe\r\n\
+Content-Length: 0\r\n\r\n";
+
+/// DNS-SD query: ID "FP", one question, PTR
+/// _services._dns-sd._udp.local, class IN.
+const MDNS_SERVICES_QUERY: [u8; 46] =
+    *b"FP\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x09_services\x07_dns-sd\x04_udp\x05local\x00\x00\x0c\x00\x01";
 
 /// NetBIOS NODE STATUS request: header (ID "FP", one question), the name
 /// "*" padded with NULs, first-level encoded ("CK" then "AA" x 15), type

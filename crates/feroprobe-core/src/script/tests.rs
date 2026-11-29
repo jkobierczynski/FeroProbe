@@ -8740,3 +8740,266 @@ end
         ]
     );
 }
+
+/// A DNS name in wire form, uncompressed.
+fn dns_name(name: &str) -> Vec<u8> {
+    let mut v = Vec::new();
+    for label in name.split('.').filter(|l| !l.is_empty()) {
+        v.push(label.len() as u8);
+        v.extend_from_slice(label.as_bytes());
+    }
+    v.push(0);
+    v
+}
+
+/// One resource record of class IN.
+fn dns_rr(name: &str, dtype: u16, rdata: &[u8]) -> Vec<u8> {
+    let mut v = dns_name(name);
+    v.extend(dtype.to_be_bytes());
+    v.extend(1u16.to_be_bytes());
+    v.extend(120u32.to_be_bytes());
+    v.extend((rdata.len() as u16).to_be_bytes());
+    v.extend_from_slice(rdata);
+    v
+}
+
+#[tokio::test]
+async fn nse_dnssd_lists_services_from_unicast_replies() {
+    let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = sock.local_addr().unwrap().port();
+    let seen: Seen = Default::default();
+    let keep = seen.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 1500];
+        while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+            let q = &buf[..n];
+            // The question name, as dotted text.
+            let (mut pos, mut labels) = (12, Vec::new());
+            while q[pos] != 0 {
+                let l = q[pos] as usize;
+                labels.push(String::from_utf8_lossy(&q[pos + 1..pos + 1 + l]).into_owned());
+                pos += 1 + l;
+            }
+            let name = labels.join(".");
+            keep.lock()
+                .unwrap()
+                .push(format!("{:02x?} {name}", &q[..4]));
+            let srv = |port: u16, target: &str| {
+                let mut r = vec![0, 0, 0, 0];
+                r.extend(port.to_be_bytes());
+                r.extend(dns_name(target));
+                r
+            };
+            let (answers, add): (Vec<Vec<u8>>, Vec<Vec<u8>>) = match name.as_str() {
+                "_services._dns-sd._udp.local" => (
+                    [
+                        "_http._tcp.local",
+                        "_device-info._tcp.local",
+                        "_http._tcp.local",
+                        "_ipp._tcp.local",
+                    ]
+                    .iter()
+                    .map(|t| dns_rr(&name, 12, &dns_name(t)))
+                    .collect(),
+                    vec![],
+                ),
+                "_http._tcp.local" => (
+                    vec![dns_rr(&name, 12, &dns_name("Web._http._tcp.local"))],
+                    vec![
+                        dns_rr("Web._http._tcp.local", 16, b"\x06path=/\x00"),
+                        dns_rr("Web._http._tcp.local", 33, &srv(8080, "h.local")),
+                        dns_rr(
+                            "h.local",
+                            28,
+                            &[0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1],
+                        ),
+                        dns_rr("h.local", 1, &[192, 0, 2, 7]),
+                        dns_rr("h.local", 1, &[192, 0, 2, 8]),
+                        dns_rr("Two._http._tcp.local", 33, &srv(80, "h.local")),
+                        dns_rr("Two._http._tcp.local", 16, b"\x03x=1"),
+                    ],
+                ),
+                "_device-info._tcp.local" => (
+                    vec![dns_rr(
+                        "Web._device-info._tcp.local",
+                        16,
+                        b"\x0cmodel=Xserve",
+                    )],
+                    vec![],
+                ),
+                // A type with no SRV record: left out.
+                _ => (
+                    vec![dns_rr(&name, 12, &dns_name("X._ipp._tcp.local"))],
+                    vec![],
+                ),
+            };
+            let mut r = q[..2].to_vec();
+            r.extend([0x84, 0, 0, 0]);
+            r.extend((answers.len() as u16).to_be_bytes());
+            r.extend([0, 0]);
+            r.extend((add.len() as u16).to_be_bytes());
+            for rr in answers.iter().chain(&add) {
+                r.extend(rr);
+            }
+            let _ = sock.send_to(&r, peer).await;
+        }
+    });
+    let src = r#"
+local dnssd = require "dnssd"
+description = "test"
+categories = { "safe" }
+portrule = function() return true end
+action = function(host, port)
+  local h = dnssd.Helper:new(host, port)
+  h:setTimeout(2000)
+  local ok, r = h:queryServices()
+  local o = { tostring(ok) }
+  for _, e in ipairs(r) do o[#o + 1] = e.name .. ": " .. table.concat(e, "; ") end
+  local m = dnssd.Helper:new()
+  m:setMulticast(true)
+  local okm, em = m:queryServices()
+  o[#o + 1] = tostring(okm) .. " " .. em
+  return table.concat(o, "\n")
+end
+"#;
+    let scan = ScriptScan::new(vec![script("dnssdt", src)], ArgTable::default(), None).unwrap();
+    let mut hosts = vec![host_with_services(&[(port, "zeroconf")])];
+    hosts[0].ports[0].protocol = Protocol::Udp;
+    scan.scan_hosts(&mut hosts).await;
+    assert_eq!(
+        hosts[0].ports[0].scripts[0].output,
+        "true\n8080/tcp http: path=/; x=1; Address=192.0.2.7 2001:db8::1\n\
+         Device Information: model=Xserve\n\
+         false Multicast DNS-SD queries are not supported by FeroProbe (outside the scan's scope)"
+    );
+    // One query per service type (the repeated one asked once), each with
+    // transaction ID "FP" and recursion desired.
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            "[46, 50, 01, 00] _services._dns-sd._udp.local",
+            "[46, 50, 01, 00] _http._tcp.local",
+            "[46, 50, 01, 00] _device-info._tcp.local",
+            "[46, 50, 01, 00] _ipp._tcp.local",
+        ]
+    );
+}
+
+/// A SIP server's answer to a request: a 100 Trying first, then 200 OK
+/// with an Allow header in two lines and a short body.
+fn sip_reply(request: &str) -> Vec<String> {
+    let via = request
+        .lines()
+        .find(|l| l.starts_with("Via:"))
+        .unwrap_or("Via: x")
+        .to_string();
+    vec![
+        format!("SIP/2.0 100 Trying\r\n{via}\r\nContent-Length: 0\r\n\r\n"),
+        format!(
+            "SIP/2.0 200 OK\r\n{via}\r\nallow: OPTIONS, INVITE\r\nAllow: BYE\r\n\
+             Server: Lab\r\nContent-Length: 4\r\n\r\nv=0\n"
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn nse_sip_options_over_udp_and_tcp_and_refused_logins() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let seen: Seen = Default::default();
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let uport = udp.local_addr().unwrap().port();
+    let keep = seen.clone();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        while let Ok((n, peer)) = udp.recv_from(&mut buf).await {
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            keep.lock()
+                .unwrap()
+                .push(format!("udp {}", req.lines().next().unwrap_or("")));
+            assert!(req.contains("\r\nUser-Agent: FeroProbe NSE\r\n"), "{req}");
+            assert!(req.contains("Via: SIP/2.0/UDP 127.0.0.1:"), "{req}");
+            for r in sip_reply(&req) {
+                let _ = udp.send_to(r.as_bytes(), peer).await;
+            }
+        }
+    });
+    let keep = seen.clone();
+    let tport = tcp_server(move |mut s| {
+        let keep = keep.clone();
+        async move {
+            let mut buf = vec![0u8; 4096];
+            let mut got = Vec::new();
+            while !got.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            let req = String::from_utf8_lossy(&got).into_owned();
+            keep.lock()
+                .unwrap()
+                .push(format!("tcp {}", req.lines().next().unwrap_or("")));
+            // The final reply split in two writes.
+            let all = sip_reply(&req).concat();
+            let (a, b) = all.split_at(all.len() - 10);
+            let _ = s.write_all(a.as_bytes()).await;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let _ = s.write_all(b.as_bytes()).await;
+        }
+    })
+    .await;
+    let src = r#"
+local sip = require "sip"
+description = "test"
+categories = { "safe" }
+portrule = function() return true end
+action = function(host, port)
+  local s = sip.Session:new(host, port)
+  assert(s:connect())
+  local ok, r = s:options()
+  local o = { port.protocol, tostring(ok), tostring(r:getErrorCode()), r:getHeader("ALLOW"),
+    r:getHeader("server"), r:getBody() }
+  local req = sip.Request:new(sip.Method.REGISTER)
+  req:setUri("sip:" .. s.sessdata:getServer())
+  local okr, er = s:exch(req)
+  local oki, ei = s:invite("sip:100@x")
+  s:close()
+  local h = sip.Helper:new(host, port, { expires = 0 })
+  assert(h:connect())
+  h:setCredentials("100", "secret100")
+  local okh, eh = h:register()
+  h:close()
+  o[#o + 1] = tostring(okr) .. " " .. er
+  o[#o + 1] = tostring(oki) .. " " .. tostring(okh) .. " " .. tostring(eh == er and ei == er)
+  return table.concat(o, "|")
+end
+"#;
+    let scan = ScriptScan::new(vec![script("sipt", src)], ArgTable::default(), None).unwrap();
+    let mut hosts = vec![host_with_services(&[(uport, "sip"), (tport, "sip")])];
+    hosts[0].ports[0].protocol = Protocol::Udp;
+    scan.scan_hosts(&mut hosts).await;
+    let out: Vec<&str> = hosts[0]
+        .ports
+        .iter()
+        .map(|p| p.scripts[0].output.as_str())
+        .collect();
+    let refused = "SIP logins and calls are not supported by FeroProbe (OPTIONS only)";
+    assert_eq!(
+        out,
+        [
+            format!("udp|true|200|OPTIONS, INVITE, BYE|Lab|v=0\n|false {refused}|false false true"),
+            format!("tcp|true|200|OPTIONS, INVITE, BYE|Lab|v=0\n|false {refused}|false false true"),
+        ]
+    );
+    // Only the two OPTIONS requests reached the servers.
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            "tcp OPTIONS sip:127.0.0.1 SIP/2.0".to_string(),
+            "udp OPTIONS sip:127.0.0.1 SIP/2.0".to_string(),
+        ]
+    );
+}
