@@ -70,6 +70,8 @@ pub fn hosts(hosts: &[HostResult], info: &RunInfo) -> String {
             .unwrap_or("");
         let head = format!("Host: {} ({name})", host.addr);
         if host.timed_out {
+            // As nmap: the host was found up before its time ran out.
+            let _ = writeln!(x, "{head}\tStatus: Up");
             let _ = writeln!(x, "{head}\tStatus: Timeout");
             continue;
         }
@@ -186,7 +188,8 @@ mod tests {
         host.timed_out = true;
         let g = render(&[host], &info());
         let lines: Vec<&str> = g.lines().collect();
-        assert_eq!(lines[1], "Host: 10.0.0.9 ()\tStatus: Timeout");
-        assert_eq!(lines.len(), 3, "{g}");
+        assert_eq!(lines[1], "Host: 10.0.0.9 ()\tStatus: Up");
+        assert_eq!(lines[2], "Host: 10.0.0.9 ()\tStatus: Timeout");
+        assert_eq!(lines.len(), 4, "{g}");
     }
 }
