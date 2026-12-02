@@ -544,7 +544,7 @@ value, so `-T4 --max-rate 2000` is aggressive with a lower packet rate.
 | Option | What it does |
 | --- | --- |
 | `--min-rate N` | Send at least N probes per second. It raises `--max-rate` to N, shortens a template's scan delay, and lets enough connect and UDP probes be in flight to keep N per second even when every probe times out (up to the open-file limit, with a warning). It is an error with a lower `--max-rate` or a longer explicit `--scan-delay` |
-| `--host-timeout TIME` | Give up on a host whose port scans and detection take longer than TIME (`30s`, `5m`). Hosts then run on their own clocks, up to 32 at once, sharing the parallelism and packet rate. A timed-out host is reported without ports: "Skipping host … due to host timeout", `Status: Timeout` in `-oG`, `timedout="true"` in XML |
+| `--host-timeout TIME` | Give up on a host whose port scans, detection and scripts take longer than TIME (`30s`, `5m`). Hosts then run on their own clocks, up to 32 at once, sharing the parallelism and packet rate. A timed-out host is reported without ports or script output: "Skipping host … due to host timeout", `Status: Timeout` in `-oG`, `timedout="true"` in XML |
 | `--stats-every TIME` | Print a progress line to standard error at this interval: `Stats: 0:01:05 elapsed; TCP SYN scan: 45.20% done (4520 of 10000 probes)` |
 
 While a scan runs in a terminal, keys work as in nmap: `v`/`V` and `d`/`D`

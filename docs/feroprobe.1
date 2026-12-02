@@ -1502,6 +1502,8 @@ and only the ports the scan probed there: see Script sandbox and scope.
 Scripts run last for each host group, after version and OS detection and
 traceroute, on the hosts found up (every host with \f[V]-Pn\f[R]) that
 were not given up on by \f[V]--host-timeout\f[R], as in nmap.
+The scripts count toward that host\[aq]s \f[V]--host-timeout\f[R] too
+(see \f[V]--host-timeout\f[R]).
 Scripts with a \f[V]prerule\f[R] run once before host discovery, and
 scripts with a \f[V]postrule\f[R] once after the last host.
 With \f[V]-sn\f[R], scripts with a \f[V]hostrule\f[R] still run, but no
@@ -4955,21 +4957,28 @@ given.
 filtered ports are not shown then.
 .SS \f[V]--host-timeout <time>\f[R]
 .PP
-Give up on a host whose port scans and detection take longer than this
-(\f[V]30s\f[R], \f[V]5m\f[R]).
+Give up on a host whose port scans, detection and scripts take longer
+than this (\f[V]30s\f[R], \f[V]5m\f[R]).
 Hosts then run on their own clocks, up to 32 at once, sharing
 \f[V]--concurrency\f[R] and the packet rate.
-A timed-out host is reported without port or OS results:
-\f[V]Skipping host <addr> due to host timeout\f[R] in normal output,
-\f[V]Status: Timeout\f[R] in grepable output and
-\f[V]timedout=\[dq]true\[dq]\f[R] in XML.
-It is not traced.
+A timed-out host is reported without port, OS, script or traceroute
+results: \f[V]Skipping host <name> (<addr>) due to host timeout\f[R] in
+normal output, a \f[V]Status: Up\f[R] and a \f[V]Status: Timeout\f[R]
+line in grepable output and \f[V]timedout=\[dq]true\[dq]\f[R] in XML.
+A host that times out during its port scans is not traced.
 \f[V]0\f[R] means no limit, as in nmap.
 .PP
-The host timeout does not yet cover scripts (\f[V]--script\f[R]): a host
-that finished its scans in time runs its scripts with their own limit,
-\f[V]--script-timeout\f[R] (ten minutes by default), per script.
-Use that option to bound the script phase.
+As in nmap, the clock counts the time spent on that host: its port
+scans, version and OS detection, and then its scripts
+(\f[V]--script\f[R], \f[V]-sC\f[R], built-in and NSE alike).
+In the script phase the clock runs while any of the host\[aq]s scripts
+runs and stops between script levels (scripts that depend on others run
+after them); rule checks and traceroute are not counted.
+When the time is up, the host\[aq]s running scripts are stopped, its
+waiting ones are not started, and the output of the ones that finished
+is dropped with the rest of its results.
+\f[V]--script-timeout\f[R] (ten minutes by default) still limits each
+script on its own; whichever limit comes first stops it.
 .SS \f[V]--min-hostgroup <size>\f[R], \f[V]--max-hostgroup <size>\f[R]
 .PP
 As in nmap, hosts are pinged in batches of up to 4096 targets, then

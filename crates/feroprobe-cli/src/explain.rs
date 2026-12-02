@@ -485,7 +485,7 @@ pub(crate) fn explain(args: &Args, f: &Facts) -> Vec<String> {
         say(
             &mut out,
             format!(
-                "each host gets its own clock and is dropped after {} (--host-timeout)",
+                "each host gets its own clock and is dropped after {} of scans and scripts (--host-timeout)",
                 duration(limit)
             ),
         );
