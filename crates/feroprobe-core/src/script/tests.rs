@@ -484,6 +484,90 @@ async fn timeouts_and_errors_give_no_output() {
     assert_eq!(ids, ["ok"]);
 }
 
+const HOST_SCRIPT: &str = r#"
+description = "test"
+categories = {"safe"}
+hostrule = function() return true end
+"#;
+
+#[tokio::test]
+async fn host_timeout_stops_a_hosts_scripts_and_drops_their_output() {
+    // A script waiting on a socket and one spinning in Lua, with no
+    // --script-timeout: only the host's own clock can stop them.
+    let waits = script(
+        "waits",
+        &format!(
+            "{PORT_SCRIPT} action = function(h, p) local s = fero.socket.new() \
+             s:connect(h, p) s:set_timeout(60000) s:receive_bytes(100000) return 'late' end"
+        ),
+    );
+    let spins = script(
+        "spins",
+        &format!("{PORT_SCRIPT} action = function() while true do end end"),
+    );
+    let ok = script(
+        "ok",
+        &format!("{HOST_SCRIPT} action = function() return 'fine' end"),
+    );
+    let port = greeter(b"").await;
+    let mut scan = ScriptScan::new(vec![waits, spins, ok], ArgTable::default(), None).unwrap();
+    scan.parallel = 4;
+    let mut hosts = vec![host_with(&[(port, PortState::Open)]), host_with(&[])];
+    let started = std::time::Instant::now();
+    scan.scan_hosts_within(&mut hosts, &[Some(Duration::from_millis(300)), None])
+        .await;
+    assert!(started.elapsed() < Duration::from_secs(10));
+    // The slow host timed out: like nmap, none of its scripts' output is
+    // kept, not even the one that finished in time.
+    assert!(hosts[0].timed_out);
+    assert!(hosts[0].scripts.is_empty());
+    assert!(hosts[0].ports[0].scripts.is_empty());
+    // The host with no limit is untouched.
+    assert!(!hosts[1].timed_out);
+    let ids: Vec<&str> = hosts[1].scripts.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["ok"]);
+}
+
+#[tokio::test]
+async fn host_timeout_clock_adds_up_over_script_levels() {
+    // Two levels of 200 ms each: the clock stops between them but keeps
+    // what each used, as nmap's does.
+    let first = script(
+        "first",
+        &format!("{HOST_SCRIPT} action = function() fero.sleep(0.2) return 'one' end"),
+    );
+    let second = script(
+        "second",
+        &format!(
+            "{HOST_SCRIPT} dependencies = {{'first'}} \
+             action = function() fero.sleep(0.2) return 'two' end"
+        ),
+    );
+    let scan = ScriptScan::new(vec![first, second], ArgTable::default(), None).unwrap();
+    let mut hosts = vec![host_with(&[]), host_with(&[])];
+    scan.scan_hosts_within(
+        &mut hosts,
+        &[
+            Some(Duration::from_millis(300)),
+            Some(Duration::from_secs(30)),
+        ],
+    )
+    .await;
+    assert!(hosts[0].timed_out);
+    assert!(hosts[0].scripts.is_empty());
+    assert!(!hosts[1].timed_out);
+    let out: Vec<&str> = hosts[1].scripts.iter().map(|s| s.output.as_str()).collect();
+    assert_eq!(out, ["one", "two"]);
+    // A host whose scans used up its whole limit runs no script.
+    let mut hosts = vec![host_with(&[])];
+    let started = std::time::Instant::now();
+    scan.scan_hosts_within(&mut hosts, &[Some(Duration::ZERO)])
+        .await;
+    assert!(started.elapsed() < Duration::from_millis(150));
+    assert!(hosts[0].timed_out);
+    assert!(hosts[0].scripts.is_empty());
+}
+
 #[tokio::test]
 async fn forced_scripts_skip_their_rules_and_timed_out_hosts_are_skipped() {
     let src = r#"categories = {"safe"}

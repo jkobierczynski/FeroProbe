@@ -193,7 +193,15 @@ pub fn table_hosts(hosts: &[HostResult], info: &RunInfo) -> String {
             }
         }
         if host.timed_out {
-            w!(out, "Skipping host {} due to host timeout", host.addr);
+            // nmap names the host as its report header does.
+            match host.hostname.as_ref().or(host.rdns.as_ref()) {
+                Some(name) => w!(
+                    out,
+                    "Skipping host {name} ({}) due to host timeout",
+                    host.addr
+                ),
+                None => w!(out, "Skipping host {} due to host timeout", host.addr),
+            }
         } else if !info.ping_only {
             print_ports(out, host, info);
         }
@@ -1163,6 +1171,14 @@ pub(crate) mod tests {
             "{table}"
         );
         assert!(!table.contains("PORT"), "{table}");
+        // A named host is named as nmap names it.
+        let mut named = host.clone();
+        named.rdns = Some("box.lan".into());
+        let table = render_table(std::slice::from_ref(&named), &info());
+        assert!(
+            table.contains("Skipping host box.lan (10.0.0.9) due to host timeout"),
+            "{table}"
+        );
         let json = render_json(std::slice::from_ref(&host), &info(), &[], &[]).unwrap();
         assert!(json.contains("\"timed_out\": true"), "{json}");
         host.timed_out = false;

@@ -1357,9 +1357,24 @@ impl ScriptScan {
 
     /// Run `script`'s action against `on`.
     async fn action(&self, script: &Script, on: Against<'_>) -> Option<ScriptResult> {
+        self.action_until(script, on, None).await
+    }
+
+    /// Run `script`'s action against `on`, stopping it at `host_deadline`
+    /// (`--host-timeout`) if `--script-timeout` does not stop it first.
+    async fn action_until(
+        &self,
+        script: &Script,
+        on: Against<'_>,
+        host_deadline: Option<Instant>,
+    ) -> Option<ScriptResult> {
         let budget = Budget::new();
         let started = Instant::now();
-        budget.reset(self.timeout.map(|t| started + t));
+        let deadline = match (self.timeout.map(|t| started + t), host_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        budget.reset(deadline);
         let what = format!("Script {}{}", script.id, on.describe());
         crate::debug::debug(2, || format!("Starting {what}"));
         let run = async {
@@ -1404,8 +1419,8 @@ impl ScriptScan {
             let ret = ret.map_err(|e| sandbox::error_text(&e, &budget))?;
             Ok::<_, String>(to_result(&lua, &script.id, ret))
         };
-        let outcome = match self.timeout {
-            Some(t) => tokio::time::timeout(t, run)
+        let outcome = match deadline {
+            Some(d) => tokio::time::timeout_at(d.into(), run)
                 .await
                 .unwrap_or_else(|_| Err(sandbox::TIMED_OUT.to_string())),
             None => run.await,
@@ -1496,11 +1511,22 @@ impl ScriptScan {
     /// output to the hosts and ports. Hosts cut short by
     /// `--host-timeout` are left alone.
     pub async fn scan_hosts(&self, hosts: &mut [HostResult]) {
+        self.scan_hosts_within(hosts, &vec![None; hosts.len()])
+            .await;
+    }
+
+    /// [`Self::scan_hosts`], with what is left of each host's
+    /// `--host-timeout` (`None`: no limit). As in nmap, a host's clock runs
+    /// while any of its scripts runs; when it runs out, the host's scripts
+    /// are stopped, the ones still waiting are not started, and the host is
+    /// marked timed out with no script output.
+    pub async fn scan_hosts_within(&self, hosts: &mut [HostResult], left: &[Option<Duration>]) {
+        let clocks = HostClocks::new(left);
         for level in &self.levels {
             // Where each script runs: (host, port index or None, script).
             let mut jobs: Vec<(usize, Option<usize>, Arc<Script>)> = Vec::new();
             for (hi, h) in hosts.iter().enumerate() {
-                if h.timed_out {
+                if h.timed_out || clocks.timed_out(hi) {
                     continue;
                 }
                 for s in level {
@@ -1534,6 +1560,7 @@ impl ScriptScan {
             }
             let done: Vec<(usize, Option<usize>, ScriptResult)> = {
                 let hosts: &[HostResult] = hosts;
+                let clocks = &clocks;
                 futures::stream::iter(jobs)
                     .map(|(hi, pi, s)| async move {
                         let h = &hosts[hi];
@@ -1541,7 +1568,11 @@ impl ScriptScan {
                             None => Against::Host(h),
                             Some(pi) => Against::Port(h, &h.ports[pi]),
                         };
-                        self.action(&s, on).await.map(|r| (hi, pi, r))
+                        // A host that ran out of time starts no more scripts.
+                        let deadline = clocks.start(hi)?;
+                        let r = self.action_until(&s, on, deadline).await;
+                        clocks.finish(hi);
+                        r.map(|r| (hi, pi, r))
                     })
                     .buffer_unordered(self.parallel.max(1))
                     .filter_map(|r| async move { r })
@@ -1549,18 +1580,108 @@ impl ScriptScan {
                     .await
             };
             for (hi, pi, r) in done {
+                if clocks.timed_out(hi) {
+                    continue;
+                }
                 match pi {
                     None => hosts[hi].scripts.push(r),
                     Some(pi) => hosts[hi].ports[pi].scripts.push(r),
                 }
             }
         }
-        for h in hosts.iter_mut() {
+        for (hi, h) in hosts.iter_mut().enumerate() {
+            if clocks.timed_out(hi) {
+                // Like nmap, a host that timed out shows no script output.
+                h.timed_out = true;
+                h.scripts.clear();
+                for p in &mut h.ports {
+                    p.scripts.clear();
+                }
+            }
             h.scripts.sort_by(|a, b| a.id.cmp(&b.id));
             for p in &mut h.ports {
                 p.scripts.sort_by(|a, b| a.id.cmp(&b.id));
             }
         }
         self.warn_refused();
+    }
+}
+
+/// Each host's `--host-timeout` clock over the script phase, as nmap keeps
+/// it: the clock runs from the start of a host's first running script to
+/// the end of its last, and stops while none runs (between script levels,
+/// say). The host times out once the clock has run longer than what the
+/// scans before left it.
+struct HostClocks(std::sync::Mutex<Vec<HostClock>>);
+
+#[derive(Clone, Copy)]
+struct HostClock {
+    /// What is left of the limit while the clock is stopped; `None`: no limit.
+    left: Option<Duration>,
+    /// Scripts running on the host now.
+    running: usize,
+    /// When the clock started, while it runs.
+    since: Option<Instant>,
+    timed_out: bool,
+}
+
+impl HostClocks {
+    fn new(left: &[Option<Duration>]) -> Self {
+        Self(std::sync::Mutex::new(
+            left.iter()
+                .map(|&left| HostClock {
+                    left,
+                    running: 0,
+                    since: None,
+                    timed_out: false,
+                })
+                .collect(),
+        ))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<HostClock>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// A script starts on host `hi`: `None` if the host has run out of
+    /// time, else the deadline its scripts stop at (`Some(None)`: none).
+    fn start(&self, hi: usize) -> Option<Option<Instant>> {
+        let mut clocks = self.lock();
+        let c = &mut clocks[hi];
+        let now = Instant::now();
+        if c.timed_out || c.left.is_some_and(|l| l.is_zero()) {
+            c.timed_out = true;
+            return None;
+        }
+        let since = *c.since.get_or_insert(now);
+        c.running += 1;
+        Some(c.left.and_then(|l| since.checked_add(l)))
+    }
+
+    /// A script on host `hi` ended: stop the clock if it was the last one,
+    /// and mark the host timed out if its time ran out.
+    fn finish(&self, hi: usize) {
+        let mut clocks = self.lock();
+        let c = &mut clocks[hi];
+        c.running = c.running.saturating_sub(1);
+        if c.running > 0 {
+            return;
+        }
+        let Some(since) = c.since.take() else {
+            return;
+        };
+        if let Some(left) = c.left {
+            let used = since.elapsed();
+            if used >= left {
+                c.timed_out = true;
+                c.left = Some(Duration::ZERO);
+            } else {
+                c.left = Some(left - used);
+            }
+        }
+    }
+
+    fn timed_out(&self, hi: usize) -> bool {
+        self.lock()[hi].timed_out
     }
 }

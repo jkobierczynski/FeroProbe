@@ -3027,7 +3027,8 @@ impl ScanJob<'_> {
     /// Scan each host on its own clock (`--host-timeout`): a host whose
     /// scans take longer than `limit` is marked timed out and loses its
     /// port and OS results. Up to [`HOST_GROUP`] hosts run at once, sharing
-    /// the parallelism and packet rate.
+    /// the parallelism and packet rate. Returns how long each host's scans
+    /// took, for the script phase to take from the same limit.
     async fn run_each(
         &self,
         live: &[Target],
@@ -3035,7 +3036,7 @@ impl ScanJob<'_> {
         cfg: &ScanConfig,
         limit: Duration,
         progress: Progress,
-    ) -> Result<()> {
+    ) -> Result<Vec<Duration>> {
         let group = host_group(live.len(), cfg);
         let mut shared = cfg.clone();
         shared.concurrency = (cfg.concurrency / group).max(1);
@@ -3071,8 +3072,9 @@ impl ScanJob<'_> {
             let shared = &shared;
             async move {
                 let mut cfg = shared.clone();
+                let started = Instant::now();
                 // A limit too far out to represent never expires.
-                cfg.deadline = Instant::now().checked_add(limit);
+                cfg.deadline = started.checked_add(limit);
                 let mut one = [host];
                 let outcome = tokio::time::timeout(
                     limit,
@@ -3080,11 +3082,13 @@ impl ScanJob<'_> {
                 )
                 .await;
                 let [host] = one;
-                (i, host, outcome)
+                (i, host, outcome, started.elapsed())
             }
         });
+        let mut used = vec![Duration::ZERO; live.len()];
         let mut results = futures::stream::iter(jobs).buffer_unordered(group);
-        while let Some((i, host, outcome)) = results.next().await {
+        while let Some((i, host, outcome, took)) = results.next().await {
+            used[i] = took;
             let timed_out = match outcome {
                 Ok(Ok(())) => false,
                 Ok(Err(e)) if is_host_timeout(&e) => true,
@@ -3095,18 +3099,25 @@ impl ScanJob<'_> {
                 progress.say(1, || {
                     format!("Skipping host {} due to host timeout", host.addr)
                 });
-                let h = &mut hosts[i];
-                h.ports.clear();
-                h.os = None;
-                h.timed_out = true;
+                drop_timed_out(&mut hosts[i]);
             } else {
                 progress.found(std::slice::from_ref(&host));
                 hosts[i] = host;
             }
         }
         done(&progress);
-        Ok(())
+        Ok(used)
     }
+}
+
+/// Mark `h` given up on by `--host-timeout` and drop its results, as nmap
+/// reports such a host without ports, OS, scripts or route.
+fn drop_timed_out(h: &mut HostResult) {
+    h.ports.clear();
+    h.os = None;
+    h.trace = None;
+    h.scripts.clear();
+    h.timed_out = true;
 }
 
 /// How many hosts `--host-timeout` scans at once: at most [`HOST_GROUP`],
@@ -3182,16 +3193,23 @@ async fn scan_group(
     let scanned: Vec<usize> = (0..hosts.len())
         .filter(|&i| !plan.discovery || hosts[i].is_up())
         .collect();
+    // As in nmap, a host timeout of 0 means none.
+    let host_limit = args.host_timeout.filter(|d| !d.is_zero());
+    // What each host's scans took of --host-timeout; its scripts get the rest.
+    let mut used = vec![Duration::ZERO; hosts.len()];
     if !plan.ping_only && !scanned.is_empty() {
         let live: Vec<Target> = scanned.iter().map(|&i| targets[i].clone()).collect();
         let mut results: Vec<HostResult> = scanned.iter().map(|&i| hosts[i].clone()).collect();
-        // As in nmap, a host timeout of 0 means none.
-        match args.host_timeout.filter(|d| !d.is_zero()) {
+        match host_limit {
             None => g.job.run(&live, &mut results, cfg, progress).await?,
             Some(limit) => {
-                g.job
+                let took = g
+                    .job
                     .run_each(&live, &mut results, cfg, limit, progress)
-                    .await?
+                    .await?;
+                for (&i, t) in scanned.iter().zip(took) {
+                    used[i] = t;
+                }
             }
         }
         for (&i, h) in scanned.iter().zip(results) {
@@ -3238,10 +3256,22 @@ async fn scan_group(
             .collect();
         if !keep.is_empty() {
             let mut group: Vec<HostResult> = keep.iter().map(|&i| hosts[i].clone()).collect();
+            // --host-timeout covers the scripts too: each host's scripts
+            // get what its scans left of the limit, as in nmap.
+            let left: Vec<Option<Duration>> = keep
+                .iter()
+                .map(|&i| host_limit.map(|l| l.saturating_sub(used[i])))
+                .collect();
             let done = progress.phase("script scan", group.len());
-            engine.scan_hosts(&mut group).await;
+            engine.scan_hosts_within(&mut group, &left).await;
             done(&progress);
-            for (&i, h) in keep.iter().zip(group) {
+            for (&i, mut h) in keep.iter().zip(group) {
+                if h.timed_out {
+                    progress.say(1, || {
+                        format!("Skipping host {} due to host timeout", h.addr)
+                    });
+                    drop_timed_out(&mut h);
+                }
                 hosts[i] = h;
             }
         }

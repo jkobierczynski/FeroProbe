@@ -992,7 +992,8 @@ only the ports the scan probed there: see
 
 Scripts run last for each host group, after version and OS detection and
 traceroute, on the hosts found up (every host with `-Pn`) that were not
-given up on by `--host-timeout`, as in nmap. Scripts with a `prerule` run
+given up on by `--host-timeout`, as in nmap. The scripts count toward
+that host's `--host-timeout` too (see [`--host-timeout`](#--host-timeout-time)). Scripts with a `prerule` run
 once before host discovery, and scripts with a `postrule` once after the
 last host. With `-sn`, scripts with a `hostrule` still run, but no port is
 probed, so they can open no socket. A list scan (`-sL`) refuses `--script`
@@ -2101,17 +2102,25 @@ itself, as in nmap, since closed and filtered ports are not shown then.
 
 #### `--host-timeout <time>`
 
-Give up on a host whose port scans and detection take longer than this
-(`30s`, `5m`). Hosts then run on their own clocks, up to 32 at once,
-sharing `--concurrency` and the packet rate. A timed-out host is reported
-without port or OS results: `Skipping host <addr> due to host timeout` in
-normal output, `Status: Timeout` in grepable output and `timedout="true"`
-in XML. It is not traced. `0` means no limit, as in nmap.
+Give up on a host whose port scans, detection and scripts take longer
+than this (`30s`, `5m`). Hosts then run on their own clocks, up to 32 at
+once, sharing `--concurrency` and the packet rate. A timed-out host is
+reported without port, OS, script or traceroute results: `Skipping host
+<name> (<addr>) due to host timeout` in normal output, a `Status: Up` and a
+`Status: Timeout` line in grepable output and `timedout="true"` in XML. A
+host that times out during its port scans is not traced. `0` means no
+limit, as in nmap.
 
-The host timeout does not yet cover scripts (`--script`): a host that
-finished its scans in time runs its scripts with their own limit,
-`--script-timeout` (ten minutes by default), per script. Use that option to bound the script
-phase.
+As in nmap, the clock counts the time spent on that host: its port scans,
+version and OS detection, and then its scripts (`--script`, `-sC`,
+built-in and NSE alike). In the script phase the clock runs while any of
+the host's scripts runs and stops between script levels (scripts that
+depend on others run after them); rule checks and traceroute are not
+counted. When the time is up, the host's running scripts are stopped, its
+waiting ones are not started, and the output of the ones that finished is
+dropped with the rest of its results. `--script-timeout` (ten minutes by
+default) still limits each script on its own; whichever limit comes first
+stops it.
 
 #### `--min-hostgroup <size>`, `--max-hostgroup <size>`
 
